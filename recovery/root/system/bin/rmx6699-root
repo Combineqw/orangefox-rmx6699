@@ -1,0 +1,339 @@
+#!/system/bin/sh
+#
+# rmx6699-root — Root toolbox & module bootloop protector for realme GT8 (RMX6699).
+#
+# Mirrors Skyward Recovery (crates/skyward-root/src/modules.rs & safety.rs):
+#   - Lists Magisk / KernelSU / SukiSU Nova / BakaSU(Resukisu) / APatch modules
+#   - Atomic enable / disable / pending-remove markers (path-traversal guarded)
+#   - One-tap Bootloop Protector safe-mode (disable all + clean modules_update)
+#   - Verified atomic backup / restore / inspection of init_boot / boot
+#   - Battery safety preflight (>=20% standalone, >=15% charging) before flashing
+#
+
+set -u
+
+ADB_ROOT="${RMX6699_ADB_ROOT:-/data/adb}"
+MOD_DIR="$ADB_ROOT/modules"
+UPD_DIR="$ADB_ROOT/modules_update"
+BACKUP_DIR="${RMX6699_ROOT_BACKUP_DIR:-/data/recovery/rmx6699-root-backup}"
+BLOCK_DIR="${RMX6699_BLOCK_DIR:-/dev/block/by-name}"
+TEST_MODE="${RMX6699_ROOT_TEST_MODE:-0}"
+
+usage() {
+    cat <<'EOF'
+Usage: rmx6699-root <command> [args]
+
+Commands:
+  status                               Show detected root frameworks & module list
+  safe-mode [--clean-update]           Disable ALL modules (bootloop protector)
+  disable <module_id>                  Create atomic disable marker for a module
+  enable <module_id>                   Remove disable marker for a module
+  remove <module_id>                   Mark module for removal on next boot
+  unremove <module_id>                 Cancel pending removal marker
+  clean-update                         Clear /data/adb/modules_update/*
+  backup-init-boot [active|_a|_b]      Atomic SHA-256-verified backup of init_boot
+  restore-init-boot <img_path> [slot] --yes
+                                       Verify SHA-256 + ANDROID! magic & restore init_boot
+  inspect-boot [active|_a|_b]          Inspect boot/init_boot header & magiskboot status
+EOF
+}
+
+active_slot() {
+    if [ "$TEST_MODE" = "1" ]; then
+        echo "${RMX6699_TEST_SLOT:-_a}"
+        return 0
+    fi
+    s=$(getprop ro.boot.slot_suffix 2>/dev/null || echo "")
+    case "$s" in
+        _a|_b) echo "$s" ;;
+        *) echo "_a" ;;
+    esac
+}
+
+validate_id() {
+    id="$1"
+    [ -n "$id" ] || return 1
+    case "$id" in
+        .*|*/*|*\\*|*..*|*" "*) return 1 ;;
+    esac
+    return 0
+}
+
+read_prop() {
+    file="$1"
+    key="$2"
+    [ -f "$file" ] || return 0
+    tr -d '\r' < "$file" 2>/dev/null | grep -m1 "^${key}=" | sed 's/^[^=]*=//'
+}
+
+sha256_file() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+check_battery_preflight() {
+    [ "$TEST_MODE" = "1" ] && return 0
+    cap_file="/sys/class/power_supply/battery/capacity"
+    stat_file="/sys/class/power_supply/battery/status"
+    [ -r "$cap_file" ] || return 0
+    cap=$(tr -d ' \r\n' < "$cap_file")
+    charging=0
+    if [ -r "$stat_file" ]; then
+        st=$(tr -d ' \r\n' < "$stat_file")
+        case "$st" in Charging|Full) charging=1 ;; esac
+    fi
+    min=20
+    [ "$charging" -eq 1 ] && min=15
+    case "$cap" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$cap" -lt "$min" ]; then
+        echo "ERROR: battery too low (${cap}% < ${min}% required)." >&2
+        return 1
+    fi
+    return 0
+}
+
+detect_frameworks() {
+    echo "=== Root Frameworks ($ADB_ROOT) ==="
+    if [ ! -d "$ADB_ROOT" ]; then
+        echo "  /data/adb not found (is /data decrypted and mounted?)"
+        return 0
+    fi
+    found=0
+    for d in magisk ksu ap suki resukisu; do
+        if [ -d "$ADB_ROOT/$d" ] || [ -e "$ADB_ROOT/$d" ]; then
+            echo "  [present] $ADB_ROOT/$d"
+            found=1
+        fi
+    done
+    [ "$found" -eq 0 ] && echo "  (none detected under $ADB_ROOT)"
+    echo "  Note: OrangeFox ramdisk/FoxFiles ships Magisk, KernelSU, KernelSU-Next, SukiSU installers under /FFiles/."
+}
+
+cmd_status() {
+    detect_frameworks
+    echo ""
+    echo "=== Modules ($MOD_DIR) ==="
+    if [ ! -d "$MOD_DIR" ]; then
+        echo "  (no modules directory)"
+    else
+        printf '%-28s %-10s %-10s %-8s %s\n' "ID" "STATE" "VERSION" "FLAGS" "NAME"
+        any=0
+        for d in "$MOD_DIR"/*; do
+            [ -d "$d" ] || continue
+            id=$(basename "$d")
+            validate_id "$id" || continue
+            any=1
+            prop="$d/module.prop"
+            name=$(read_prop "$prop" name)
+            [ -n "$name" ] || name="$id"
+            ver=$(read_prop "$prop" version)
+            [ -n "$ver" ] || ver="-"
+            state="enabled"
+            [ -f "$d/disable" ] && state="disabled"
+            flags=""
+            [ -f "$d/remove" ] && flags="${flags}R"
+            { [ -f "$d/update" ] || [ -d "$UPD_DIR/$id" ]; } && flags="${flags}U"
+            [ -d "$d/zygisk" ] && flags="${flags}Z"
+            [ -n "$flags" ] || flags="-"
+            printf '%-28s %-10s %-10s %-8s %s\n' "$id" "$state" "$ver" "$flags" "$name"
+        done
+        [ "$any" -eq 0 ] && echo "  (no installed modules)"
+        echo "  Flags: R=pending remove, U=pending update, Z=has zygisk/"
+    fi
+    if [ -d "$UPD_DIR" ]; then
+        cnt=$(find "$UPD_DIR" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')
+        echo ""
+        echo "Pending updates in $UPD_DIR: $cnt"
+    fi
+}
+
+toggle_flag() {
+    id="$1"
+    flag="$2"
+    want="$3"
+    validate_id "$id" || { echo "ERROR: invalid module id '$id'" >&2; return 1; }
+    target_dir="$MOD_DIR/$id"
+    if [ ! -d "$target_dir" ] || [ -L "$target_dir" ]; then
+        echo "ERROR: module directory not found or symlink refused: $target_dir" >&2
+        return 1
+    fi
+    flag_path="$target_dir/$flag"
+    if [ "$want" = "1" ]; then
+        tmp="$target_dir/.${flag}.tmp"
+        : > "$tmp" || return 1
+        sync 2>/dev/null || true
+        mv -f "$tmp" "$flag_path" || { rm -f "$tmp"; return 1; }
+        echo "OK: set $flag for $id"
+    else
+        rm -f "$flag_path"
+        echo "OK: cleared $flag for $id"
+    fi
+}
+
+cmd_clean_update() {
+    if [ ! -d "$UPD_DIR" ]; then
+        echo "No $UPD_DIR directory; nothing to clean."
+        return 0
+    fi
+    removed=0
+    for item in "$UPD_DIR"/*; do
+        [ -e "$item" ] || continue
+        rm -rf "$item"
+        removed=$((removed + 1))
+    done
+    sync 2>/dev/null || true
+    echo "Cleaned $removed pending entry(ies) from $UPD_DIR."
+}
+
+cmd_safe_mode() {
+    clean_upd=0
+    [ "${1:-}" = "--clean-update" ] && clean_upd=1
+    if [ ! -d "$MOD_DIR" ]; then
+        echo "No $MOD_DIR directory found (is /data decrypted?)."
+        [ "$clean_upd" -eq 1 ] && cmd_clean_update
+        return 0
+    fi
+    disabled=0
+    for d in "$MOD_DIR"/*; do
+        [ -d "$d" ] || continue
+        [ -L "$d" ] && continue
+        id=$(basename "$d")
+        validate_id "$id" || continue
+        toggle_flag "$id" "disable" 1 || return 1
+        disabled=$((disabled + 1))
+    done
+    echo "Bootloop protector: disabled $disabled module(s)."
+    [ "$clean_upd" -eq 1 ] && cmd_clean_update
+}
+
+resolve_slot() {
+    s="${1:-active}"
+    case "$s" in
+        active|"") active_slot ;;
+        _a|_b) echo "$s" ;;
+        a) echo "_a" ;;
+        b) echo "_b" ;;
+        *) echo "ERROR: invalid slot '$s'" >&2; return 1 ;;
+    esac
+}
+
+cmd_backup_init_boot() {
+    slot=$(resolve_slot "${1:-active}") || return 1
+    part="init_boot${slot}"
+    src="$BLOCK_DIR/$part"
+    [ "$TEST_MODE" = "1" ] && src="$BLOCK_DIR/${part}.img"
+    [ -e "$src" ] || { echo "ERROR: partition not found: $src" >&2; return 1; }
+    mkdir -p "$BACKUP_DIR" || { echo "ERROR: cannot create $BACKUP_DIR" >&2; return 1; }
+    ts=$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo "now")
+    dst="$BACKUP_DIR/${part}_${ts}.img"
+    tmp="${dst}.tmp"
+    echo "Backing up $src -> $dst ..."
+    src_sha=$(sha256_file "$src")
+    dd if="$src" of="$tmp" bs=4M 2>/dev/null || { rm -f "$tmp"; echo "ERROR: dd failed" >&2; return 1; }
+    sync 2>/dev/null || true
+    mv -f "$tmp" "$dst" || return 1
+    dst_sha=$(sha256_file "$dst")
+    if [ "$src_sha" != "$dst_sha" ]; then
+        echo "ERROR: SHA-256 mismatch (src=$src_sha dst=$dst_sha)" >&2
+        return 1
+    fi
+    printf '%s  %s\n' "$dst_sha" "$(basename "$dst")" > "${dst}.sha256"
+    sync 2>/dev/null || true
+    echo "OK: verified backup saved ($dst)"
+    echo "SHA-256: $dst_sha"
+}
+
+cmd_restore_init_boot() {
+    img="${1:-}"
+    shift || true
+    slot_arg="active"
+    confirmed=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --yes) confirmed=1 ;;
+            *) slot_arg="$1" ;;
+        esac
+        shift
+    done
+    [ -n "$img" ] && [ -f "$img" ] || { echo "ERROR: backup image not found: '$img'" >&2; return 1; }
+    [ "$confirmed" -eq 1 ] || { echo "ERROR: pass --yes to confirm writing init_boot." >&2; return 2; }
+    check_battery_preflight || return 1
+    magic=$(dd if="$img" bs=1 count=8 2>/dev/null | tr -d '\0')
+    if [ "$magic" != "ANDROID!" ]; then
+        echo "ERROR: refusing to flash — invalid boot magic '$magic' (expected ANDROID!)." >&2
+        return 1
+    fi
+    if [ -f "${img}.sha256" ]; then
+        expected=$(awk '{print $1}' "${img}.sha256")
+        actual=$(sha256_file "$img")
+        if [ "$expected" != "$actual" ]; then
+            echo "ERROR: backup .sha256 mismatch (expected $expected, got $actual)." >&2
+            return 1
+        fi
+        echo "Verified companion SHA-256: $actual"
+    fi
+    slot=$(resolve_slot "$slot_arg") || return 1
+    part="init_boot${slot}"
+    dst="$BLOCK_DIR/$part"
+    [ "$TEST_MODE" = "1" ] && dst="$BLOCK_DIR/${part}.img"
+    [ -e "$dst" ] || { echo "ERROR: target not found: $dst" >&2; return 1; }
+    if [ -b "$dst" ] && command -v blockdev >/dev/null 2>&1; then
+        blockdev --setrw "$dst" 2>/dev/null || true
+    fi
+    img_sha=$(sha256_file "$img")
+    img_sz=$(wc -c < "$img" | tr -d ' \r\n')
+    dd if="$img" of="$dst" bs=4M conv=notrunc 2>/dev/null || { echo "ERROR: restore write failed" >&2; return 1; }
+    sync 2>/dev/null || true
+    rb_sha=$(dd if="$dst" bs=1 count="$img_sz" 2>/dev/null | sha256sum | awk '{print $1}')
+    if [ "$img_sha" != "$rb_sha" ]; then
+        echo "ERROR: readback SHA-256 mismatch (expected $img_sha, got $rb_sha)" >&2
+        return 1
+    fi
+    echo "OK: restored $part and verified readback SHA-256=$rb_sha"
+}
+
+cmd_inspect_boot() {
+    slot=$(resolve_slot "${1:-active}") || return 1
+    MB=""
+    for c in /sbin/magiskboot /system/bin/magiskboot; do
+        [ -x "$c" ] && { MB="$c"; break; }
+    done
+    for base in init_boot boot; do
+        dev="$BLOCK_DIR/${base}${slot}"
+        [ "$TEST_MODE" = "1" ] && dev="$BLOCK_DIR/${base}${slot}.img"
+        echo "=== ${base}${slot} ==="
+        if [ ! -e "$dev" ]; then
+            echo "  missing ($dev)"
+            continue
+        fi
+        magic=$(dd if="$dev" bs=1 count=8 2>/dev/null | tr -d '\0')
+        echo "  magic: $magic"
+        if [ -n "$MB" ]; then
+            tmp=$(mktemp -d 2>/dev/null || echo "/tmp/mb_$$")
+            mkdir -p "$tmp"
+            (cd "$tmp" && "$MB" unpack "$dev" 2>&1 | sed 's/^/  /')
+            rm -rf "$tmp"
+        else
+            echo "  (magiskboot not found in /sbin or /system/bin)"
+        fi
+    done
+}
+
+CMD="${1:-status}"
+[ "$#" -gt 0 ] && shift
+
+case "$CMD" in
+    status)            cmd_status ;;
+    safe-mode)         cmd_safe_mode "${1:-}" ;;
+    disable)           toggle_flag "${1:-}" "disable" 1 ;;
+    enable)            toggle_flag "${1:-}" "disable" 0 ;;
+    remove)            toggle_flag "${1:-}" "remove" 1 ;;
+    unremove)          toggle_flag "${1:-}" "remove" 0 ;;
+    clean-update)      cmd_clean_update ;;
+    backup-init-boot)  cmd_backup_init_boot "${1:-active}" ;;
+    restore-init-boot) cmd_restore_init_boot "$@" ;;
+    inspect-boot)      cmd_inspect_boot "${1:-active}" ;;
+    -h|--help|help)    usage ;;
+    *) echo "ERROR: unknown command '$CMD'" >&2; usage; exit 2 ;;
+esac

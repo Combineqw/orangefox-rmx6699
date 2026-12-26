@@ -32,6 +32,20 @@
    - 修正 `BoardConfig.mk` 中 `TARGET_RECOVERY_DEVICE_MODULES` 使用 `+=`（避免覆盖 `debuggerd strace`）。
    - 所有 `OF_*` 变量按官方 `fox_16.0` 参考树（`mondrian`）置于 `BoardConfig.mk`，确保 `orangefox_soong_config.mk` 与 Make 均可读取。
 
+## 已移植的 Skyward 实用功能（1–4，无需 fork 橙狐 C++ 源码）
+
+所有功能同时提供 **CLI 命令（`/system/bin/rmx6699-*`）** 与 **一键可刷入式附加包（`/FFiles/RMX6699/*.zip`、`/sdcard/Fox/FoxFiles/RMX6699/*.zip` 及 CI Artifact `addons/`）**，直接在橙狐界面点选刷入即可看到输出，无需输入命令：
+
+| 功能 | 终端命令 | 一键可刷入 ZIP | 说明 |
+| --- | --- | --- | --- |
+| **交互菜单总入口** | `rmx6699-toolbox` | — | 终端内数字菜单串联全部 4 项功能 |
+| **AVB 2.0 禁用/还原** | `rmx6699-avb status\|disable\|restore` | `RMX6699-AVB20-Disable.zip` / `Restore.zip` | 针对 A/B `SM8750` 直接读写 256B `AVB0` 大端头（`vbmeta*` 双槽，偏移 120 `flags \|= 0x03`），修改前强制备份并 SHA-256 校验（弥补橙狐自带 `OF_avb20.sh` 不支持 A/B 的限制） |
+| **Root 工具箱与模块救砖** | `rmx6699-root status\|safe-mode\|disable\|enable\|backup-init-boot\|restore-init-boot\|inspect-boot` | `RMX6699-Modules-SafeMode.zip` | 管理 Magisk/KernelSU/SukiSU/BakaSU(Resukisu)/APatch 模块、原子标记开关、一键全部禁用+清理 `modules_update`、`init_boot` 电量门禁与 SHA-256 校验备份/还原 |
+| **防丢基带/校准备份** | `rmx6699-backup create\|verify\|list` | `RMX6699-EFS-Persist-Backup.zip` | 一键打包 `persist`、`modemst1/2`、`fsg/fsc`、`dtbo_*`、`vbmeta*`、`init_boot_*` 并生成核验 `SHA256SUMS.txt` |
+| **解密与分区诊断看板** | `rmx6699-diag [--save]` | `RMX6699-Decrypt-Diag.zip` | 对比 `vendor` 与 `my_manifest` SPL、KeyMint/StrongBox/Weaver/Touch/Vibrator 服务状态、驱动节点、`vbmeta*` flags、A/B 槽位与 `super` 分区摘要 |
+
+> 另：橙狐官方 ramdisk 已内置 `Magisk`、`KernelSU`、`KernelSU-Next` 与 `SukiSU` 安装包（位于 `/FFiles/`）。
+
 ## 注意事项（首次真机测试重点）
 
 - **触控 HAL**：`recovery/root/vendor/odm/bin/hw/` 沿用 `kmiit/twrp_device_oplus_sm87xx`（其 README 标记 Realme GT8 CN 触控可用，走 `touch-service-launcher.sh` 默认分支 `vendor-oplus-hardware-touch-V2-hbp5-service`）。如果真机进入 OrangeFox 后触控异常，需要从 `RMX6699` 原厂 `recovery.img` 中提取 `/odm/bin/hw/vendor-oplus-hardware-touch-V2-service` 及项目 `25600` 的 `tp` 固件配置替换。

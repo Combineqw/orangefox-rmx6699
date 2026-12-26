@@ -48,7 +48,47 @@ jobs:
         run: |
           sh -n recovery/root/vendor/bin/override-spl.sh
           sh -n recovery/root/vendor/odm/bin/hw/touch-service-launcher.sh
+          sh -n recovery/root/system/bin/rmx6699-avb
+          sh -n recovery/root/system/bin/rmx6699-root
+          sh -n recovery/root/system/bin/rmx6699-backup
+          sh -n recovery/root/system/bin/rmx6699-diag
+          sh -n recovery/root/system/bin/rmx6699-toolbox
           bash -n vendorsetup.sh
+          bash -n scripts/build-addons.sh
+          bash -n scripts/fox-callback.sh
+
+      - name: Test RMX6699 tools and addon ZIP generation
+        run: |
+          TMP=$(mktemp -d)
+          trap 'rm -rf "$TMP"' EXIT
+          bash scripts/build-addons.sh "$TMP/addons"
+          test -f "$TMP/addons/RMX6699-AVB20-Disable.zip"
+          test -f "$TMP/addons/RMX6699-AVB20-Restore.zip"
+          test -f "$TMP/addons/RMX6699-Modules-SafeMode.zip"
+          test -f "$TMP/addons/RMX6699-EFS-Persist-Backup.zip"
+          test -f "$TMP/addons/RMX6699-Decrypt-Diag.zip"
+          # Mock AVB0 header (256B, flags=0) and verify disable -> backup -> restore
+          python3 - "$TMP/vbmeta_a.img" <<'PY'
+          import struct, sys
+          buf = bytearray(4096)
+          buf[0:4] = b"AVB0"
+          struct.pack_into(">Q", buf, 112, 1)
+          struct.pack_into(">I", buf, 120, 0)
+          buf[128:139] = b"avbtool 1.3"
+          open(sys.argv[1], "wb").write(buf)
+          PY
+          RMX6699_AVB_TEST_DIR="$TMP" RMX6699_AVB_BACKUP_DIR="$TMP/bk" sh recovery/root/system/bin/rmx6699-avb disable active
+          RMX6699_AVB_TEST_DIR="$TMP" RMX6699_AVB_BACKUP_DIR="$TMP/bk" sh recovery/root/system/bin/rmx6699-avb status active > "$TMP/avb1.txt"
+          grep -q '0x03' "$TMP/avb1.txt"
+          RMX6699_AVB_TEST_DIR="$TMP" RMX6699_AVB_BACKUP_DIR="$TMP/bk" sh recovery/root/system/bin/rmx6699-avb restore active
+          RMX6699_AVB_TEST_DIR="$TMP" RMX6699_AVB_BACKUP_DIR="$TMP/bk" sh recovery/root/system/bin/rmx6699-avb status active > "$TMP/avb2.txt"
+          grep -q '0x00' "$TMP/avb2.txt"
+          # Mock modules and verify bootloop protector safe mode
+          mkdir -p "$TMP/adb/modules/mod_a" "$TMP/adb/modules_update/mod_a"
+          printf 'id=mod_a\nname=TestMod\nversion=1.0\n' > "$TMP/adb/modules/mod_a/module.prop"
+          RMX6699_ADB_ROOT="$TMP/adb" sh recovery/root/system/bin/rmx6699-root safe-mode --clean-update
+          test -f "$TMP/adb/modules/mod_a/disable"
+          test ! -d "$TMP/adb/modules_update/mod_a"
 
       - name: Test override-spl.sh my_manifest precedence
         run: |
@@ -154,7 +194,14 @@ jobs:
           rm -rf "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/.git"
           chmod 0755 \
             "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/vendor/bin/override-spl.sh" \
-            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/vendor/odm/bin/hw/touch-service-launcher.sh"
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/vendor/odm/bin/hw/touch-service-launcher.sh" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/system/bin/rmx6699-avb" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/system/bin/rmx6699-root" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/system/bin/rmx6699-backup" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/system/bin/rmx6699-diag" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/system/bin/rmx6699-toolbox" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/scripts/build-addons.sh" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/scripts/fox-callback.sh"
 
       - name: Build OrangeFox recoveryimage
         working-directory: ofox
@@ -212,6 +259,8 @@ jobs:
             [ -f "$z" ] && cp -f "$z" "$GITHUB_WORKSPACE/release/"
           done
 
+          bash "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/scripts/build-addons.sh" "$GITHUB_WORKSPACE/release/addons"
+
           {
             echo ""
             echo "Device: realme GT8 (RMX6699 / RE6400L1 / prjname 25600)"
@@ -222,7 +271,7 @@ jobs:
           } >> "$GITHUB_WORKSPACE/release/INFO.txt"
 
           cd "$GITHUB_WORKSPACE/release"
-          sha256sum "$OUT_IMG_NAME" OrangeFox-*.zip 2>/dev/null | tee SHA256SUMS.txt || sha256sum "$OUT_IMG_NAME" | tee SHA256SUMS.txt
+          sha256sum "$OUT_IMG_NAME" OrangeFox-*.zip addons/*.zip 2>/dev/null | tee SHA256SUMS.txt || sha256sum "$OUT_IMG_NAME" | tee SHA256SUMS.txt
 
       - name: Upload build artifacts
         if: inputs.SHOULD_RELEASE == 'false'

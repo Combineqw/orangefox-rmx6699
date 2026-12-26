@@ -1,0 +1,141 @@
+#!/system/bin/sh
+#
+# rmx6699-backup — One-tap anti-brick critical partition backup for realme GT8 (RMX6699).
+#
+# Dumps baseband/calibration, DTBO, AVB vbmeta*, and init_boot partitions with
+# per-file SHA-256 readback verification and SHA256SUMS.txt manifest.
+# Mirrors Skyward v0.6.0 roadmap P0-3.
+#
+
+set -u
+
+BLOCK_DIR="${RMX6699_BLOCK_DIR:-/dev/block/by-name}"
+BASE_OUT="${RMX6699_BACKUP_ROOT:-/sdcard/Fox/backups}"
+TEST_MODE="${RMX6699_BACKUP_TEST_MODE:-0}"
+
+CRITICAL_PARTS="persist modemst1 modemst2 fsg fsc dtbo_a dtbo_b vbmeta_a vbmeta_b vbmeta_system_a vbmeta_system_b vbmeta_vendor_a vbmeta_vendor_b init_boot_a init_boot_b"
+
+usage() {
+    cat <<'EOF'
+Usage: rmx6699-backup <command> [options]
+
+Commands:
+  create [--out-dir <dir>]   Backup persist, modemst1/2, fsg/fsc, dtbo, vbmeta*, init_boot + SHA256SUMS.txt
+  verify <backup_dir>        Verify every image against SHA256SUMS.txt
+  list                       List existing backups under /sdcard/Fox/backups
+EOF
+}
+
+sha256_file() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+cmd_create() {
+    out_dir=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --out-dir)
+                shift
+                [ "$#" -gt 0 ] || { echo "ERROR: --out-dir requires a path" >&2; exit 2; }
+                out_dir="$1"
+                ;;
+            *) echo "ERROR: unknown option '$1'" >&2; return 2 ;;
+        esac
+        shift
+    done
+
+    if [ -z "$out_dir" ]; then
+        if [ "$TEST_MODE" != "1" ] && ! grep -q ' /data ' /proc/mounts 2>/dev/null && ! grep -q ' /sdcard ' /proc/mounts 2>/dev/null; then
+            echo "ERROR: /data and /sdcard are not mounted/decrypted. Decrypt /data first or pass --out-dir <path>." >&2
+            return 1
+        fi
+        ts=$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo "backup")
+        out_dir="$BASE_OUT/RMX6699-critical-${ts}"
+    fi
+
+    mkdir -p "$out_dir" || { echo "ERROR: cannot create $out_dir" >&2; return 1; }
+    manifest="$out_dir/SHA256SUMS.txt"
+    info="$out_dir/BACKUP_INFO.txt"
+    : > "$manifest"
+
+    {
+        echo "Device: realme GT8 (RMX6699 / RE6400L1)"
+        echo "Created (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+        if [ "$TEST_MODE" != "1" ]; then
+            echo "Slot: $(getprop ro.boot.slot_suffix 2>/dev/null || echo unknown)"
+            echo "OS release: $(getprop ro.build.version.release 2>/dev/null || echo unknown)"
+            echo "OS SPL: $(getprop ro.build.version.security_patch 2>/dev/null || echo unknown)"
+            echo "Vendor SPL: $(getprop ro.vendor.build.security_patch 2>/dev/null || echo unknown)"
+        fi
+        echo ""
+    } > "$info"
+
+    ok=0
+    skipped=0
+    failed=0
+    for p in $CRITICAL_PARTS; do
+        src="$BLOCK_DIR/$p"
+        [ "$TEST_MODE" = "1" ] && src="$BLOCK_DIR/${p}.img"
+        if [ ! -e "$src" ]; then
+            echo "SKIP $p (not present: $src)"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        dst="$out_dir/${p}.img"
+        tmp="${dst}.tmp"
+        echo -n "DUMP $p ... "
+        src_sha=$(sha256_file "$src")
+        if ! dd if="$src" of="$tmp" bs=4M 2>/dev/null; then
+            rm -f "$tmp"
+            echo "FAILED (read/write)"
+            failed=$((failed + 1))
+            continue
+        fi
+        sync 2>/dev/null || true
+        mv -f "$tmp" "$dst"
+        dst_sha=$(sha256_file "$dst")
+        if [ "$src_sha" != "$dst_sha" ]; then
+            echo "FAILED (SHA-256 mismatch)"
+            failed=$((failed + 1))
+            continue
+        fi
+        sz=$(wc -c < "$dst" | tr -d ' \r\n')
+        printf '%s  %s\n' "$dst_sha" "${p}.img" >> "$manifest"
+        printf '%-18s %12s bytes  %s\n' "$p" "$sz" "$dst_sha" >> "$info"
+        echo "OK ($sz bytes)"
+        ok=$((ok + 1))
+    done
+    sync 2>/dev/null || true
+    echo ""
+    echo "Backup dir: $out_dir"
+    echo "Summary: ok=$ok skipped=$skipped failed=$failed"
+    [ "$failed" -eq 0 ] && [ "$ok" -gt 0 ]
+}
+
+cmd_verify() {
+    dir="${1:-}"
+    [ -n "$dir" ] && [ -f "$dir/SHA256SUMS.txt" ] || {
+        echo "ERROR: SHA256SUMS.txt not found in '$dir'" >&2
+        return 1
+    }
+    (cd "$dir" && sha256sum -c SHA256SUMS.txt)
+}
+
+cmd_list() {
+    if [ ! -d "$BASE_OUT" ]; then
+        echo "No backups directory: $BASE_OUT"
+        return 0
+    fi
+    ls -1d "$BASE_OUT"/RMX6699-critical-* 2>/dev/null || echo "(no critical backups found)"
+}
+
+CMD="${1:-create}"
+[ "$#" -gt 0 ] && shift
+
+case "$CMD" in
+    create) cmd_create "$@" ;;
+    verify) cmd_verify "${1:-}" ;;
+    list)   cmd_list ;;
+    -h|--help|help) usage ;;
+    *) echo "ERROR: unknown command '$CMD'" >&2; usage; exit 2 ;;
+esac

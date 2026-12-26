@@ -75,6 +75,11 @@ if [ "$1" = "$FDEVICE" ] || [ "$FOX_BUILD_DEVICE" = "$FDEVICE" ]; then
 
     # Guarded internally in OrangeFox_vendor.sh to FOX_MANIFEST_VER=14.1 only
     export FOX_ADD_API_V36_PREBUILTS=2
+
+    # Package one-tap RMX6699 Skyward-ported addon ZIPs into /sdcard/Fox/FoxFiles/RMX6699/
+    if [ -f "$PWD/device/realme/rmx6699/scripts/fox-callback.sh" ]; then
+        export FOX_LOCAL_CALLBACK_SCRIPT="$PWD/device/realme/rmx6699/scripts/fox-callback.sh"
+    fi
 else
     if [ -z "$FOX_BUILD_DEVICE" ] && [ -z "${BASH_SOURCE[0]}" ]; then
         echo "I: This script requires bash. Not processing the $FDEVICE $(basename "$0")"

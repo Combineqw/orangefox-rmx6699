@@ -1,0 +1,121 @@
+#!/system/bin/sh
+#
+# rmx6699-diag — Decryption, SPL alignment, hardware HAL, super & A/B diagnostic board.
+# Mirrors Skyward v0.6.0 roadmap P0-1 & P1-9.
+#
+
+set -u
+
+LOG_DIR="/sdcard/Fox/logs"
+SAVE=0
+[ "${1:-}" = "--save" ] && SAVE=1
+
+prop() {
+    getprop "$1" 2>/dev/null || echo ""
+}
+
+read_prop_file() {
+    f="$1"
+    k="$2"
+    [ -f "$f" ] || { echo "(missing)"; return 0; }
+    v=$(tr -d '\r' < "$f" 2>/dev/null | grep -m1 "^${k}=" | sed 's/^[^=]*=//')
+    [ -n "$v" ] && echo "$v" || echo "(unset)"
+}
+
+report() {
+    echo "========================================"
+    echo " realme GT8 (RMX6699) Recovery Diag"
+    echo " UTC: $(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+    echo "========================================"
+
+    echo ""
+    echo "[Device & Slot]"
+    echo "  model          : $(prop ro.product.model)"
+    echo "  device         : $(prop ro.product.device)"
+    echo "  prjname        : $(prop ro.boot.prjname)"
+    echo "  slot_suffix    : $(prop ro.boot.slot_suffix)"
+    echo "  fox_version    : $(prop ro.twrp.device_version)"
+    echo "  usb.config     : $(prop sys.usb.config)"
+    echo "  usb.state      : $(prop sys.usb.state)"
+    echo "  se.no_sb       : $(prop twrp.se.no_sb)"
+    echo "  crypto.ready   : $(prop crypto.ready)"
+
+    echo ""
+    echo "[SPL / KeyMint Alignment]"
+    echo "  runtime release        : $(prop ro.build.version.release)"
+    echo "  runtime os patch       : $(prop ro.build.version.security_patch)"
+    echo "  runtime vendor patch   : $(prop ro.vendor.build.security_patch)"
+    echo "  prepdecrypt.setpatch   : $(prop prepdecrypt.setpatch)"
+    for pair in "vendor:/vendor/build.prop" "my_manifest:/my_manifest/build.prop" "system:/system_root/system/build.prop"; do
+        name="${pair%%:*}"
+        file="${pair#*:}"
+        if [ -f "$file" ]; then
+            echo "  $name vendor_spl    : $(read_prop_file "$file" ro.vendor.build.security_patch)"
+            echo "  $name os_spl        : $(read_prop_file "$file" ro.build.version.security_patch)"
+        fi
+    done
+
+    echo ""
+    echo "[Data Mount & Crypto Services]"
+    grep -E ' /(data|metadata|firmware) ' /proc/mounts 2>/dev/null | sed 's/^/  /' || echo "  (/data /metadata /firmware not mounted)"
+    for svc in vendor.keymint-qti vendor.keymint-strongbox vendor.weaver_nxp vendor.secure_element vendor.qseecomd vendor.gatekeeper_default vendor.touch-aidl-2 vendor.oplus.vibrator override-spl; do
+        st=$(prop "init.svc.${svc}")
+        [ -n "$st" ] || st="(not registered)"
+        printf '  %-28s : %s\n' "$svc" "$st"
+    done
+
+    echo ""
+    echo "[Key Hardware Nodes & Modules]"
+    for node in /dev/st54spi_gpio /dev/nq-nci /dev/awinic_haptic /dev/qseecom /dev/smcinvoke; do
+        if [ -e "$node" ]; then
+            ls -l "$node" 2>/dev/null | sed 's/^/  /'
+        else
+            echo "  MISSING: $node"
+        fi
+    done
+    if command -v lsmod >/dev/null 2>&1; then
+        echo "  Loaded crypto/touch/chg modules:"
+        lsmod 2>/dev/null | grep -E 'st54|nxp|nfc|oplus|haptic|adsp|qsee|smcinvoke' | sed 's/^/    /' || echo "    (none matched)"
+    fi
+
+    echo ""
+    echo "[AVB 2.0 (vbmeta*) Status]"
+    if command -v rmx6699-avb >/dev/null 2>&1; then
+        rmx6699-avb status all 2>&1 | sed 's/^/  /'
+    else
+        echo "  rmx6699-avb not found"
+    fi
+
+    echo ""
+    echo "[A/B Slot & Super Summary]"
+    if command -v bootctl >/dev/null 2>&1; then
+        echo "  bootctl current-slot : $(bootctl get-current-slot 2>/dev/null || echo unknown)"
+        echo "  slot 0 bootable/succ : $(bootctl is-slot-bootable 0 2>/dev/null || echo ?) / $(bootctl is-slot-marked-successful 0 2>/dev/null || echo ?)"
+        echo "  slot 1 bootable/succ : $(bootctl is-slot-bootable 1 2>/dev/null || echo ?) / $(bootctl is-slot-marked-successful 1 2>/dev/null || echo ?)"
+    fi
+    if [ -d /dev/block/mapper ]; then
+        echo "  mapper entries:"
+        ls -1 /dev/block/mapper 2>/dev/null | grep -E 'system|vendor|odm|my_manifest|my_product|product' | tr '\n' ' ' | sed 's/^/    /'
+        echo ""
+    fi
+    if command -v lpdump >/dev/null 2>&1; then
+        echo "  lpdump summary:"
+        lpdump 2>/dev/null | grep -E 'Size:|Maximum size:|Group:|Name:' | head -n 30 | sed 's/^/    /'
+    fi
+
+    echo ""
+    echo "[override-spl.sh Recent Log]"
+    if [ -f /tmp/recovery.log ]; then
+        grep 'override-spl.sh' /tmp/recovery.log | tail -n 20 | sed 's/^/  /' || echo "  (no override-spl lines)"
+    fi
+}
+
+if [ "$SAVE" -eq 1 ]; then
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    out="$LOG_DIR/rmx6699-diag-$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null || echo log).txt"
+    report | tee "$out" 2>/dev/null || report
+    echo ""
+    echo "Saved report to: $out"
+else
+    report
+fi

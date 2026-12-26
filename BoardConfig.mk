@@ -199,7 +199,14 @@ OF_SETTINGS_ROOT_DIRECTORY              := /data/recovery
 OF_MISCELLANEOUS_ROOT_DIRECTORY         := /sdcard
 OF_QUICK_BACKUP_LIST                    := /boot;/init_boot;/vendor_boot;/dtbo;/data;
 
-# Ensure executable bits on recovery shell scripts even if checked out on Windows/NTFS.
+# Ensure executable bits on recovery shell scripts & bundle one-tap RMX6699 addon ZIPs
+# into /FFiles/RMX6699/ inside the recovery ramdisk (available even before /data decrypts).
 BOARD_RECOVERY_IMAGE_PREPARE += \
     if [ -f $(TARGET_RECOVERY_ROOT_OUT)/vendor/bin/override-spl.sh ]; then chmod 0755 $(TARGET_RECOVERY_ROOT_OUT)/vendor/bin/override-spl.sh; fi; \
-    if [ -f $(TARGET_RECOVERY_ROOT_OUT)/vendor/odm/bin/hw/touch-service-launcher.sh ]; then chmod 0755 $(TARGET_RECOVERY_ROOT_OUT)/vendor/odm/bin/hw/touch-service-launcher.sh; fi;
+    if [ -f $(TARGET_RECOVERY_ROOT_OUT)/vendor/odm/bin/hw/touch-service-launcher.sh ]; then chmod 0755 $(TARGET_RECOVERY_ROOT_OUT)/vendor/odm/bin/hw/touch-service-launcher.sh; fi; \
+    for f in rmx6699-avb rmx6699-root rmx6699-backup rmx6699-diag rmx6699-toolbox; do \
+        if [ -f $(TARGET_RECOVERY_ROOT_OUT)/system/bin/$$f ]; then chmod 0755 $(TARGET_RECOVERY_ROOT_OUT)/system/bin/$$f; fi; \
+    done; \
+    if [ -f $(DEVICE_PATH)/scripts/build-addons.sh ]; then \
+        bash $(DEVICE_PATH)/scripts/build-addons.sh $(TARGET_RECOVERY_ROOT_OUT)/FFiles/RMX6699; \
+    fi;

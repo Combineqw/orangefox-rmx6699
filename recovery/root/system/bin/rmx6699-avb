@@ -1,0 +1,346 @@
+#!/system/bin/sh
+#
+# rmx6699-avb — A/B AVB 2.0 (vbmeta*) inspector, disabler, and restorer.
+#
+# Ported from Skyward Recovery (crates/skyward-root/src/avb.rs) for realme GT8
+# (RMX6699 / SM8750 / sun). Unlike OrangeFox's legacy A-only OF_avb20.sh, this
+# operates directly on the 256-byte big-endian AvbVBMetaImageHeader:
+#   offset   0..3 : magic "AVB0"
+#   offset 112..119: rollback_index (u64 BE)
+#   offset 120..123: flags (u32 BE) — bit 0 (0x1) hashtree, bit 1 (0x2) verification
+#   offset 124..127: rollback_index_location (u32 BE)
+#   offset 128..175: release_string (ASCII, NUL-terminated)
+#
+# Always saves a one-time SHA-256-verified 256-byte header backup before any
+# modification, and reads back modified flags to verify persistence.
+#
+
+set -u
+
+BACKUP_DIR="${RMX6699_AVB_BACKUP_DIR:-/data/recovery/rmx6699-avb-backup}"
+TEST_DIR="${RMX6699_AVB_TEST_DIR:-}"
+BLOCK_DIR="${RMX6699_BLOCK_DIR:-/dev/block/by-name}"
+VBMETA_BASES="vbmeta vbmeta_system vbmeta_vendor"
+
+FLAG_HASHTREE=1
+FLAG_VERIFICATION=2
+FLAG_BOTH=3
+
+usage() {
+    cat <<'EOF'
+Usage: rmx6699-avb <command> [options]
+
+Commands:
+  status [active|all]        Inspect vbmeta / vbmeta_system / vbmeta_vendor flags
+  disable [active|all]       Backup 256B header and set flags |= 0x03 (AVB+verity off)
+  restore [active|all]       Restore original flags & header from verified backup
+
+Options:
+  --backup-dir <dir>         Override backup directory (default: /data/recovery/rmx6699-avb-backup)
+  --hashtree-only            Only disable dm-verity (flags |= 0x01)
+  --verification-only        Only disable AVB verification (flags |= 0x02)
+EOF
+}
+
+active_slot() {
+    if [ -n "$TEST_DIR" ]; then
+        echo "${RMX6699_TEST_SLOT:-_a}"
+        return 0
+    fi
+    s=$(getprop ro.boot.slot_suffix 2>/dev/null || echo "")
+    case "$s" in
+        _a|_b) echo "$s" ;;
+        *) echo "_a" ;;
+    esac
+}
+
+target_partitions() {
+    scope="${1:-active}"
+    case "$scope" in
+        active)
+            s=$(active_slot)
+            for b in $VBMETA_BASES; do echo "${b}${s}"; done
+            ;;
+        all|both)
+            for s in _a _b; do
+                for b in $VBMETA_BASES; do echo "${b}${s}"; done
+            done
+            ;;
+        _a|_b)
+            for b in $VBMETA_BASES; do echo "${b}${scope}"; done
+            ;;
+        vbmeta_a|vbmeta_b|vbmeta_system_a|vbmeta_system_b|vbmeta_vendor_a|vbmeta_vendor_b)
+            echo "$scope"
+            ;;
+        *)
+            echo "ERROR: invalid target scope '$scope'" >&2
+            exit 2
+            ;;
+    esac
+}
+
+part_path() {
+    p="$1"
+    if [ -n "$TEST_DIR" ]; then
+        echo "$TEST_DIR/${p}.img"
+    else
+        echo "$BLOCK_DIR/${p}"
+    fi
+}
+
+hex_bytes() {
+    # Print lowercase contiguous hex for $2 bytes starting at byte offset $1 of file $3.
+    dd if="$3" bs=1 skip="$1" count="$2" 2>/dev/null | od -An -tx1 | tr -d ' \n\r\t'
+}
+
+read_u32_be() {
+    h=$(hex_bytes "$1" 4 "$2")
+    [ "${#h}" -eq 8 ] || return 1
+    printf '%u\n' "0x$h"
+}
+
+read_u64_be() {
+    h=$(hex_bytes "$1" 8 "$2")
+    [ "${#h}" -eq 16 ] || return 1
+    printf '%u\n' "0x$h"
+}
+
+write_u32_be() {
+    val="$1"
+    target="$2"
+    off="$3"
+    h=$(printf '%08x' "$val")
+    b1=$(echo "$h" | cut -c1-2)
+    b2=$(echo "$h" | cut -c3-4)
+    b3=$(echo "$h" | cut -c5-6)
+    b4=$(echo "$h" | cut -c7-8)
+    # Unlock read-only block devices when blockdev is available (ignored on regular files).
+    if [ -b "$target" ] && command -v blockdev >/dev/null 2>&1; then
+        blockdev --setrw "$target" 2>/dev/null || true
+    fi
+    printf "\\$(printf '%03o' "0x$b1")\\$(printf '%03o' "0x$b2")\\$(printf '%03o' "0x$b3")\\$(printf '%03o' "0x$b4")" \
+        | dd of="$target" bs=1 seek="$off" count=4 conv=notrunc 2>/dev/null || return 1
+    sync 2>/dev/null || true
+}
+
+read_magic() {
+    dd if="$1" bs=1 count=4 2>/dev/null | tr -d '\0'
+}
+
+read_release_string() {
+    dd if="$1" bs=1 skip=128 count=48 2>/dev/null | tr -d '\0' | tr -cd '[:print:]'
+}
+
+sha256_file() {
+    sha256sum "$1" | awk '{print $1}'
+}
+
+ensure_backup_dir_writable() {
+    if [ -z "$TEST_DIR" ] && [ "$BACKUP_DIR" = "/data/recovery/rmx6699-avb-backup" ]; then
+        if ! grep -q ' /data ' /proc/mounts 2>/dev/null; then
+            echo "ERROR: /data is not mounted/decrypted. Decrypt /data first or pass --backup-dir <writable_dir>." >&2
+            return 1
+        fi
+    fi
+    mkdir -p "$BACKUP_DIR" || {
+        echo "ERROR: cannot create backup directory: $BACKUP_DIR" >&2
+        return 1
+    }
+}
+
+backup_header_if_absent() {
+    part="$1"
+    src="$2"
+    hdr="$BACKUP_DIR/avb-${part}.hdr"
+    sha="$BACKUP_DIR/avb-${part}.sha256"
+    meta="$BACKUP_DIR/avb-${part}.meta"
+    if [ -f "$hdr" ] && [ -f "$sha" ]; then
+        expected=$(tr -d ' \r\n' < "$sha")
+        actual=$(sha256_file "$hdr")
+        if [ "$expected" = "$actual" ]; then
+            echo "  backup: already exists and verified ($hdr)"
+            return 0
+        fi
+        echo "ERROR: existing backup checksum mismatch for $part ($hdr)" >&2
+        return 1
+    fi
+
+    tmp_hdr="${hdr}.tmp"
+    dd if="$src" of="$tmp_hdr" bs=1 count=256 2>/dev/null || { rm -f "$tmp_hdr"; return 1; }
+    sz=$(wc -c < "$tmp_hdr" | tr -d ' \r\n')
+    if [ "$sz" -ne 256 ]; then
+        rm -f "$tmp_hdr"
+        echo "ERROR: truncated AVB header read for $part ($sz bytes)" >&2
+        return 1
+    fi
+    magic=$(read_magic "$tmp_hdr")
+    if [ "$magic" != "AVB0" ]; then
+        rm -f "$tmp_hdr"
+        echo "ERROR: invalid AVB magic '$magic' in $part" >&2
+        return 1
+    fi
+    digest=$(sha256_file "$tmp_hdr")
+    flags=$(read_u32_be 120 "$tmp_hdr")
+    mv -f "$tmp_hdr" "$hdr" || return 1
+    # Verify persisted copy
+    disk_digest=$(sha256_file "$hdr")
+    if [ "$digest" != "$disk_digest" ]; then
+        echo "ERROR: backup verification failed for $part" >&2
+        return 1
+    fi
+    printf '%s\n' "$digest" > "${sha}.tmp" && mv -f "${sha}.tmp" "$sha" || return 1
+    printf 'partition=%s\noriginal_flags=%u\nheader_sha256=%s\n' "$part" "$flags" "$digest" > "${meta}.tmp" \
+        && mv -f "${meta}.tmp" "$meta" || return 1
+    sync 2>/dev/null || true
+    echo "  backup: saved $hdr (orig_flags=$flags, sha256=$digest)"
+}
+
+cmd_status() {
+    scope="${1:-all}"
+    found=0
+    printf '%-18s %-6s %-10s %-10s %-8s %-6s %s\n' "PARTITION" "FLAGS" "VERITY" "AVB_VERIF" "ROLLBACK" "BACKUP" "RELEASE"
+    for p in $(target_partitions "$scope"); do
+        dev=$(part_path "$p")
+        if [ ! -e "$dev" ]; then
+            printf '%-18s %s\n' "$p" "MISSING ($dev)"
+            continue
+        fi
+        found=1
+        magic=$(read_magic "$dev")
+        if [ "$magic" != "AVB0" ]; then
+            printf '%-18s %s\n' "$p" "INVALID_MAGIC ($magic)"
+            continue
+        fi
+        flags=$(read_u32_be 120 "$dev")
+        rb=$(read_u64_be 112 "$dev")
+        rel=$(read_release_string "$dev")
+        verity="enabled"
+        avb="enabled"
+        [ $((flags & FLAG_HASHTREE)) -ne 0 ] && verity="disabled"
+        [ $((flags & FLAG_VERIFICATION)) -ne 0 ] && avb="disabled"
+        bk="no"
+        [ -f "$BACKUP_DIR/avb-${p}.hdr" ] && bk="yes"
+        printf '%-18s 0x%02x   %-10s %-10s %-8s %-6s %s\n' "$p" "$flags" "$verity" "$avb" "$rb" "$bk" "$rel"
+    done
+    [ "$found" -eq 1 ] || { echo "ERROR: no vbmeta partitions found." >&2; return 1; }
+}
+
+cmd_disable() {
+    scope="${1:-active}"
+    mask="$2"
+    ensure_backup_dir_writable || return 1
+    rc=0
+    for p in $(target_partitions "$scope"); do
+        dev=$(part_path "$p")
+        if [ ! -e "$dev" ]; then
+            echo "SKIP $p: not present ($dev)"
+            continue
+        fi
+        magic=$(read_magic "$dev")
+        if [ "$magic" != "AVB0" ]; then
+            echo "ERROR $p: invalid magic '$magic'" >&2
+            rc=1
+            continue
+        fi
+        echo "[$p] $dev"
+        backup_header_if_absent "$p" "$dev" || { rc=1; continue; }
+        old_flags=$(read_u32_be 120 "$dev")
+        new_flags=$((old_flags | mask))
+        if [ "$old_flags" -eq "$new_flags" ]; then
+            printf '  already patched: flags=0x%02x\n' "$old_flags"
+            continue
+        fi
+        write_u32_be "$new_flags" "$dev" 120 || { echo "ERROR $p: write failed" >&2; rc=1; continue; }
+        check_flags=$(read_u32_be 120 "$dev")
+        if [ "$check_flags" -ne "$new_flags" ]; then
+            printf 'ERROR %s: verify mismatch (expected 0x%02x, got 0x%02x)\n' "$p" "$new_flags" "$check_flags" >&2
+            rc=1
+            continue
+        fi
+        printf '  PATCHED: flags 0x%02x -> 0x%02x (verified)\n' "$old_flags" "$check_flags"
+    done
+    return "$rc"
+}
+
+cmd_restore() {
+    scope="${1:-active}"
+    rc=0
+    for p in $(target_partitions "$scope"); do
+        dev=$(part_path "$p")
+        hdr="$BACKUP_DIR/avb-${p}.hdr"
+        sha="$BACKUP_DIR/avb-${p}.sha256"
+        if [ ! -e "$dev" ]; then
+            echo "SKIP $p: device not present ($dev)"
+            continue
+        fi
+        if [ ! -f "$hdr" ] || [ ! -f "$sha" ]; then
+            echo "SKIP $p: no backup found in $BACKUP_DIR"
+            continue
+        fi
+        expected=$(tr -d ' \r\n' < "$sha")
+        actual=$(sha256_file "$hdr")
+        if [ "$expected" != "$actual" ]; then
+            echo "ERROR $p: backup SHA-256 mismatch; refusing to restore" >&2
+            rc=1
+            continue
+        fi
+        orig_flags=$(read_u32_be 120 "$hdr")
+        cur_flags=$(read_u32_be 120 "$dev")
+        if [ "$cur_flags" -eq "$orig_flags" ]; then
+            printf '[%s] already matches backup flags=0x%02x\n' "$p" "$orig_flags"
+            continue
+        fi
+        write_u32_be "$orig_flags" "$dev" 120 || { echo "ERROR $p: restore write failed" >&2; rc=1; continue; }
+        check_flags=$(read_u32_be 120 "$dev")
+        if [ "$check_flags" -ne "$orig_flags" ]; then
+            printf 'ERROR %s: restore verify mismatch (expected 0x%02x, got 0x%02x)\n' "$p" "$orig_flags" "$check_flags" >&2
+            rc=1
+            continue
+        fi
+        printf '[%s] RESTORED: flags 0x%02x -> 0x%02x (verified)\n' "$p" "$cur_flags" "$check_flags"
+    done
+    return "$rc"
+}
+
+CMD="${1:-status}"
+[ "$#" -gt 0 ] && shift
+SCOPE=""
+MASK="$FLAG_BOTH"
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --backup-dir)
+            shift
+            [ "$#" -gt 0 ] || { echo "ERROR: --backup-dir requires a path" >&2; exit 2; }
+            BACKUP_DIR="$1"
+            ;;
+        --hashtree-only)
+            MASK="$FLAG_HASHTREE"
+            ;;
+        --verification-only)
+            MASK="$FLAG_VERIFICATION"
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            if [ -z "$SCOPE" ]; then
+                SCOPE="$1"
+            else
+                echo "ERROR: unexpected argument '$1'" >&2
+                usage
+                exit 2
+            fi
+            ;;
+    esac
+    shift
+done
+
+case "$CMD" in
+    status)  cmd_status "${SCOPE:-all}" ;;
+    disable) cmd_disable "${SCOPE:-active}" "$MASK" ;;
+    restore) cmd_restore "${SCOPE:-active}" ;;
+    -h|--help|help) usage ;;
+    *) echo "ERROR: unknown command '$CMD'" >&2; usage; exit 2 ;;
+esac

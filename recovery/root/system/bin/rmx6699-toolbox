@@ -1,0 +1,62 @@
+#!/system/bin/sh
+#
+# rmx6699-toolbox — Interactive Terminal menu for Skyward-ported RMX6699 tools.
+#
+
+set -u
+
+show_menu() {
+    echo ""
+    echo "============================================"
+    echo "  realme GT8 (RMX6699) Toolbox for OrangeFox"
+    echo "============================================"
+    echo "  1) AVB 2.0 状态检查 (vbmeta*)"
+    echo "  2) AVB 2.0 禁用 (当前槽位, 自动备份)"
+    echo "  3) AVB 2.0 还原 (从校验备份恢复)"
+    echo "  4) Root 与模块列表状态"
+    echo "  5) 模块救砖安全模式 (禁用全部 + 清更新)"
+    echo "  6) 单独禁用 / 启用指定模块"
+    echo "  7) 备份当前槽位 init_boot (SHA-256 校验)"
+    echo "  8) 防丢基带/校准一键备份套餐"
+    echo "  9) 解密与分区健康诊断 (打印并保存)"
+    echo "  0) 退出"
+    echo "============================================"
+    printf "请选择 [0-9]: "
+}
+
+while true; do
+    show_menu
+    read -r choice || exit 0
+    echo ""
+    case "$choice" in
+        1) rmx6699-avb status all ;;
+        2)
+            printf "确认备份并禁用当前槽位 AVB 2.0 + dm-verity? [y/N]: "
+            read -r ok
+            [ "$ok" = "y" ] || [ "$ok" = "Y" ] && rmx6699-avb disable active || echo "已取消。"
+            ;;
+        3)
+            printf "确认从备份还原当前槽位 vbmeta*? [y/N]: "
+            read -r ok
+            [ "$ok" = "y" ] || [ "$ok" = "Y" ] && rmx6699-avb restore active || echo "已取消。"
+            ;;
+        4) rmx6699-root status ;;
+        5) rmx6699-root safe-mode --clean-update ;;
+        6)
+            rmx6699-root status
+            printf "输入模块 ID: "
+            read -r mid
+            printf "操作 (disable/enable): "
+            read -r act
+            case "$act" in
+                disable|enable) rmx6699-root "$act" "$mid" ;;
+                *) echo "无效操作。" ;;
+            esac
+            ;;
+        7) rmx6699-root backup-init-boot active ;;
+        8) rmx6699-backup create ;;
+        9) rmx6699-diag --save ;;
+        0|q|Q) exit 0 ;;
+        *) echo "无效选项: $choice" ;;
+    esac
+done
