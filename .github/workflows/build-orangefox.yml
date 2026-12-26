@@ -89,11 +89,17 @@ jobs:
 
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
+        with:
+          # Keep >=8 GiB on / for apt packages, /tmp, and runner diagnostics
+          # (prevents ENOSPC on single-root 145 GiB ubuntu-24.04 runners).
+          root-reserve-mb: 8192
+          swap-size-mb: 4096
 
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
           create-symlink: true
+          max-size: 5G
 
       - name: Setup zram swap
         run: |
@@ -109,12 +115,14 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
-            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            git git-lfs gnupg gperf lib32ncurses-dev lib32readline-dev \
             lib32z1-dev libelf-dev liblz4-tool libncurses-dev libssl-dev libxml2 \
             libxml2-utils lz4 lzop pngcrush repo rsync schedtool squashfs-tools \
             unzip xsltproc zip zlib1g-dev zstd python3 python3-pip
+          sudo apt-get clean
+          df -h
           git config --global user.name "${{ github.actor }}"
           git config --global user.email "${{ github.actor }}@users.noreply.github.com"
 
