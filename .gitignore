@@ -1,0 +1,17 @@
+# Never commit stock firmware images, build outputs, or secrets
+*.img
+*.bin
+!recovery/root/**/*.bin
+*.zip
+*.tar
+*.tar.gz
+*.tar.xz
+*.log
+out/
+.ccache/
+release/
+*.key
+*.pem
+!security/*.x509.pem
+.DS_Store
+Thumbs.db

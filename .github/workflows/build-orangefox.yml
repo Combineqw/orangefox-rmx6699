@@ -1,0 +1,235 @@
+name: OrangeFox RMX6699 Builder
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ORANGEFOX_BRANCH:
+        description: "OrangeFox manifest branch (16.0 uses complete OrangeFox/Manifest.git)"
+        required: true
+        type: choice
+        default: "16.0"
+        options:
+          - "16.0"
+          - "14.1"
+      LUNCH_SUFFIX:
+        description: "Lunch suffix for twrp_rmx6699-<suffix> (use bp2a-eng on 16.0, eng on 14.1)"
+        required: true
+        default: "bp2a-eng"
+      PATCH_AVB_ROLLBACK:
+        description: "Ensure recovery.img AVB hash footer has rollback_index=1 (RMX6699 requirement)"
+        required: true
+        type: choice
+        default: "true"
+        options:
+          - "true"
+          - "false"
+      SHOULD_RELEASE:
+        description: "Publish a GitHub Release with recovery.img and SHA256SUMS.txt"
+        required: true
+        type: choice
+        default: "false"
+        options:
+          - "false"
+          - "true"
+
+jobs:
+  validate:
+    name: Validate scripts and metadata
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout device tree
+        uses: actions/checkout@v4
+
+      - name: Shell syntax check
+        run: |
+          sh -n recovery/root/vendor/bin/override-spl.sh
+          sh -n recovery/root/vendor/odm/bin/hw/touch-service-launcher.sh
+          bash -n vendorsetup.sh
+
+      - name: Test override-spl.sh my_manifest precedence
+        run: |
+          TMP=$(mktemp -d)
+          trap 'rm -rf "$TMP"' EXIT
+          mkdir -p "$TMP/system/system" "$TMP/vendor" "$TMP/my_manifest"
+          printf 'ro.build.version.release=17\nro.build.version.security_patch=2026-11-01\n' > "$TMP/system/system/build.prop"
+          printf 'ro.vendor.build.security_patch=2026-11-01\n' > "$TMP/vendor/build.prop"
+          printf 'ro.vendor.build.security_patch=2026-12-01\nro.build.version.security_patch=2026-12-01\nro.build.display.id=RMX6699_17.0.2.301(CN01)\n' > "$TMP/my_manifest/build.prop"
+          OUT=$(SPL_TEST_ROOT="$TMP" SPL_DRY_RUN=1 sh recovery/root/vendor/bin/override-spl.sh)
+          echo "$OUT"
+          echo "$OUT" | grep -qx 'ro.vendor.build.security_patch=2026-12-01'
+          echo "$OUT" | grep -qx 'ro.build.version.security_patch=2026-12-01'
+          echo "$OUT" | grep -qx 'ro.build.version.release=17'
+
+  build:
+    name: Build OrangeFox recovery.img
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - name: Prepare build metadata
+        run: |
+          BRANCH="${{ inputs.ORANGEFOX_BRANCH }}"
+          SUFFIX="${{ inputs.LUNCH_SUFFIX }}"
+          if [ "$BRANCH" = "14.1" ] && [ "$SUFFIX" = "bp2a-eng" ]; then
+            SUFFIX="eng"
+          fi
+          echo "OFOX_BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          echo "LUNCH_TARGET=twrp_rmx6699-${SUFFIX}" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=$(date -u +%Y%m%d)" >> "$GITHUB_ENV"
+          echo "OUT_IMG_NAME=OrangeFox-rmx6699-fox_${BRANCH}-$(date -u +%Y%m%d).img" >> "$GITHUB_ENV"
+
+      - name: Cleanup runner disk
+        uses: rokibhasansagar/slimhub_actions@main
+
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          create-symlink: true
+
+      - name: Setup zram swap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zram-tools
+          sudo modprobe zram || true
+          sudo sed -i 's/^#PERCENT=50/PERCENT=90/' /etc/default/zramswap
+          sudo sed -i 's/^#PRIORITY=100/PRIORITY=1000/' /etc/default/zramswap
+          sudo systemctl restart zramswap || true
+          zramctl || true
+
+      - name: Install Android build dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses-dev libssl-dev libxml2 \
+            libxml2-utils lz4 lzop pngcrush repo rsync schedtool squashfs-tools \
+            unzip xsltproc zip zlib1g-dev zstd python3 python3-pip
+          git config --global user.name "${{ github.actor }}"
+          git config --global user.email "${{ github.actor }}@users.noreply.github.com"
+
+      - name: Checkout this device tree
+        uses: actions/checkout@v4
+        with:
+          path: device_tree_src
+
+      - name: Sync OrangeFox sources
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ofox"
+          if [ "$OFOX_BRANCH" = "16.0" ]; then
+            cd "$GITHUB_WORKSPACE/ofox"
+            repo init --depth=1 -u https://gitlab.com/OrangeFox/Manifest.git -b fox_16.0
+            (while true; do echo "$(date -u +%T) Syncing OrangeFox fox_16.0..."; sleep 60; done) &
+            TIP_PID=$!
+            trap 'kill $TIP_PID 2>/dev/null || true' EXIT
+            repo sync -c -j4 --no-clone-bundle --no-tags
+          else
+            git clone --depth=1 https://gitlab.com/OrangeFox/sync.git "$GITHUB_WORKSPACE/ofox_sync"
+            "$GITHUB_WORKSPACE/ofox_sync/orangefox_sync.sh" --branch 14.1 --path "$GITHUB_WORKSPACE/ofox"
+          fi
+
+      - name: Install RMX6699 device tree into build root
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ofox/device/realme"
+          rm -rf "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699"
+          cp -a "$GITHUB_WORKSPACE/device_tree_src" "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699"
+          rm -rf "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/.git"
+          chmod 0755 \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/vendor/bin/override-spl.sh" \
+            "$GITHUB_WORKSPACE/ofox/device/realme/rmx6699/recovery/root/vendor/odm/bin/hw/touch-service-launcher.sh"
+
+      - name: Build OrangeFox recoveryimage
+        working-directory: ofox
+        run: |
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export FOX_BUILD_DEVICE=rmx6699
+          export FOX_BUILD_TYPE=Alpha
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache"
+          export CCACHE_EXEC="$(command -v ccache)"
+          export CCACHE_MAXSIZE=5G
+          export USE_CCACHE=1
+          source build/envsetup.sh
+          lunch "$LUNCH_TARGET"
+          (while true; do echo "$(date -u +%T) Building OrangeFox..."; free -h; sleep 30; done) &
+          TIP_PID=$!
+          trap 'kill $TIP_PID 2>/dev/null || true' EXIT
+          mka recoveryimage
+
+      - name: Verify AVB footer rollback_index and collect outputs
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          SRC_IMG="$GITHUB_WORKSPACE/ofox/out/target/product/rmx6699/recovery.img"
+          DST_IMG="$GITHUB_WORKSPACE/release/$OUT_IMG_NAME"
+          test -f "$SRC_IMG"
+          cp -f "$SRC_IMG" "$DST_IMG"
+
+          AVBTOOL=""
+          if [ -x "$GITHUB_WORKSPACE/ofox/out/host/linux-x86/bin/avbtool" ]; then
+            AVBTOOL="$GITHUB_WORKSPACE/ofox/out/host/linux-x86/bin/avbtool"
+          elif [ -f "$GITHUB_WORKSPACE/ofox/external/avb/avbtool.py" ]; then
+            AVBTOOL="python3 $GITHUB_WORKSPACE/ofox/external/avb/avbtool.py"
+          fi
+
+          if [ -n "$AVBTOOL" ]; then
+            echo "=== Initial AVB info ===" | tee "$GITHUB_WORKSPACE/release/INFO.txt"
+            $AVBTOOL info_image --image "$DST_IMG" 2>&1 | tee -a "$GITHUB_WORKSPACE/release/INFO.txt" || true
+
+            if [ "${{ inputs.PATCH_AVB_ROLLBACK }}" = "true" ]; then
+              RB_VAL=$($AVBTOOL info_image --image "$DST_IMG" 2>/dev/null | awk '/Rollback Index:/{print $3; exit}')
+              if [ -z "$RB_VAL" ] || [ "$RB_VAL" -lt 1 ] 2>/dev/null; then
+                echo "Applying AVB hash footer with rollback_index=1..." | tee -a "$GITHUB_WORKSPACE/release/INFO.txt"
+                $AVBTOOL erase_footer --image "$DST_IMG" 2>/dev/null || true
+                $AVBTOOL add_hash_footer \
+                  --image "$DST_IMG" \
+                  --partition_size 104857600 \
+                  --partition_name recovery \
+                  --rollback_index 1
+                echo "=== Updated AVB info ===" | tee -a "$GITHUB_WORKSPACE/release/INFO.txt"
+                $AVBTOOL info_image --image "$DST_IMG" 2>&1 | tee -a "$GITHUB_WORKSPACE/release/INFO.txt"
+              fi
+            fi
+          fi
+
+          for z in "$GITHUB_WORKSPACE"/ofox/out/target/product/rmx6699/OrangeFox-*.zip; do
+            [ -f "$z" ] && cp -f "$z" "$GITHUB_WORKSPACE/release/"
+          done
+
+          {
+            echo ""
+            echo "Device: realme GT8 (RMX6699 / RE6400L1 / prjname 25600)"
+            echo "OrangeFox branch: fox_${OFOX_BRANCH}"
+            echo "Lunch target: ${LUNCH_TARGET}"
+            echo "Build date (UTC): ${BUILD_DATE}"
+            echo "Commit: ${{ github.sha }}"
+          } >> "$GITHUB_WORKSPACE/release/INFO.txt"
+
+          cd "$GITHUB_WORKSPACE/release"
+          sha256sum "$OUT_IMG_NAME" OrangeFox-*.zip 2>/dev/null | tee SHA256SUMS.txt || sha256sum "$OUT_IMG_NAME" | tee SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        if: inputs.SHOULD_RELEASE == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeFox-rmx6699-fox_${{ inputs.ORANGEFOX_BRANCH }}-${{ env.BUILD_DATE }}
+          path: release/*
+
+      - name: Publish GitHub Release
+        if: inputs.SHOULD_RELEASE == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ofox-rmx6699-${{ env.BUILD_DATE }}-${{ github.run_id }}
+          name: OrangeFox RMX6699 (fox_${{ inputs.ORANGEFOX_BRANCH }}) - ${{ env.BUILD_DATE }}
+          body_path: release/INFO.txt
+          files: release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
